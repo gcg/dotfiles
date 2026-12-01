@@ -263,13 +263,9 @@ ghpr() {
 }
 
 btop() {
-  local theme
-  if [[ "$(defaults read -g AppleInterfaceStyle 2>/dev/null)" == "Dark" ]]; then
-    theme="kanagawa-dragon"
-  else
-    theme="kanagawa-lotus"
+  if [[ -x ~/.config/btop/sync-theme.sh ]]; then
+    ~/.config/btop/sync-theme.sh auto
   fi
-  sed -i '' "s/^color_theme = .*/color_theme = \"$theme\"/" ~/.config/btop/btop.conf
   command btop "$@"
 }
 
