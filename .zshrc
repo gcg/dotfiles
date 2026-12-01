@@ -81,7 +81,7 @@ zstyle ':omz:update' mode reminder  # just remind me to update when it's time
 # Custom plugins may be added to $ZSH_CUSTOM/plugins/
 # Example format: plugins=(rails git textmate ruby lighthouse)
 # Add wisely, as too many plugins slow down shell startup.
-plugins=(git aws brew colorize command-not-found composer docker docker-compose golang history npm macos laravel5 zsh-autosuggestions zsh-syntax-highlighting)
+plugins=(git aws brew colorize command-not-found composer docker docker-compose golang history npm macos laravel zsh-autosuggestions zsh-syntax-highlighting)
 
 source $ZSH/oh-my-zsh.sh
 
@@ -300,3 +300,4 @@ fi
 
 # Added by Antigravity CLI installer
 export PATH="/Users/gcg/.local/bin:$PATH"
+alias pb='promptbook' # promptbook-alias
