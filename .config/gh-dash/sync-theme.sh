@@ -4,10 +4,16 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MODE="${1:-auto}"
 RELOAD_TMUX=false
+RELOAD_REX=false
 
-if [[ "${2:-}" == "--reload-tmux" ]]; then
-  RELOAD_TMUX=true
-fi
+case "${2:-}" in
+  --reload-tmux) RELOAD_TMUX=true ;;
+  --reload-rex)  RELOAD_REX=true ;;
+esac
+
+# Hammerspoon runs us with a bare PATH
+export PATH="/opt/homebrew/bin:$PATH"
+REX="$(command -v rex || echo "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")"
 
 if [[ "$MODE" == "auto" ]]; then
   if [[ "$(defaults read -g AppleInterfaceStyle 2>/dev/null || true)" == "Dark" ]]; then
@@ -51,4 +57,21 @@ if [[ "$RELOAD_TMUX" == true ]] && command -v tmux >/dev/null 2>&1; then
       ) &
     fi
   done < <(tmux list-panes -a -F '#{pane_id} #{pane_pid}' 2>/dev/null || true)
+fi
+
+if [[ "$RELOAD_REX" == true && -x "$REX" ]]; then
+  rex() { "$REX" --autostart=false "$@"; }
+  while read -r block; do
+    [[ -z "$block" ]] && continue
+    pid="$(rex block call -s "$block" -b "$block" process 2>/dev/null | jq -r '.foreground.pid // empty')" || continue
+    [[ -z "$pid" ]] && continue
+    # foreground is `gh dash` itself, or the gh-dash binary under it
+    if ps -p "$pid" -o args= 2>/dev/null | grep -qE 'gh[ -]dash' || pgrep -P "$pid" -f 'gh-dash' >/dev/null 2>&1; then
+      rex send-key -s "$block" -b "$block" ctrl+c
+      (
+        sleep 0.4
+        rex send -s "$block" -b "$block" 'gh dash' && rex send-key -s "$block" -b "$block" enter
+      ) &
+    fi
+  done < <(rex block ls -A -q --short=false 2>/dev/null || true)
 fi

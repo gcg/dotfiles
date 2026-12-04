@@ -8,9 +8,8 @@ local _ = require("wallpaper")
 ThemeWatcher = hs.distributednotifications.new(function()
 	local mode = hs.host.interfaceStyle() == "Dark" and "dark" or "light"
 	local home = os.getenv("HOME")
-	for _, script in ipairs({ "/.config/btop/sync-theme.sh", "/.config/gh-dash/sync-theme.sh" }) do
-		hs.task.new(home .. script, nil, { mode }):start()
-	end
+	hs.task.new(home .. "/.config/btop/sync-theme.sh", nil, { mode }):start()
+	hs.task.new(home .. "/.config/gh-dash/sync-theme.sh", nil, { mode, "--reload-rex" }):start()
 end, "AppleInterfaceThemeChangedNotification")
 ThemeWatcher:start()
 
