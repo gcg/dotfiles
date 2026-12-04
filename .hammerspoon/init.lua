@@ -3,6 +3,17 @@ local _ = require("configwatcher")
 -- changes wallpaper randomly on all screens in timer
 local _ = require("wallpaper")
 
+-- sync btop/gh-dash themes on macOS dark/light switch (covers Rex and any terminal, not just tmux)
+-- global so it isn't garbage collected
+ThemeWatcher = hs.distributednotifications.new(function()
+	local mode = hs.host.interfaceStyle() == "Dark" and "dark" or "light"
+	local home = os.getenv("HOME")
+	for _, script in ipairs({ "/.config/btop/sync-theme.sh", "/.config/gh-dash/sync-theme.sh" }) do
+		hs.task.new(home .. script, nil, { mode }):start()
+	end
+end, "AppleInterfaceThemeChangedNotification")
+ThemeWatcher:start()
+
 -- -- quits the preview if no open windows left.
 -- -- Create a filter for the Preview application
 -- local previewFilter = hs.window.filter.new("Preview")
