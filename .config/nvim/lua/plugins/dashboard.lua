@@ -50,6 +50,42 @@ local function get_git_branch(cwd)
 	return nil
 end
 
+---@param cwd string
+---@return number, number
+local function get_ahead_behind(cwd)
+	local res = vim.system({ "git", "rev-list", "--left-right", "--count", "HEAD...@{upstream}" }, { cwd = cwd, text = true }):wait()
+	if res.code ~= 0 or not res.stdout then
+		return 0, 0
+	end
+	local ahead, behind = res.stdout:match("(%d+)%s+(%d+)")
+	return tonumber(ahead) or 0, tonumber(behind) or 0
+end
+
+---@param cwd string
+---@return { status: string, path: string }[]
+local function get_dirty_files(cwd)
+	local res = vim.system({ "git", "status", "--porcelain" }, { cwd = cwd, text = true }):wait()
+	if res.code ~= 0 or not res.stdout or res.stdout == "" then
+		return {}
+	end
+	local files = {}
+	for line in res.stdout:gmatch("[^\r\n]+") do
+		if #line >= 4 then
+			local status = vim.trim(line:sub(1, 2))
+			local path = line:sub(4)
+			-- Handle renamed entries: "old -> new"
+			local renamed = path:match(" %-> (.+)$")
+			if renamed then
+				path = renamed
+			end
+			-- Strip surrounding quotes git adds for paths with spaces
+			path = path:gsub('^"(.*)"$', "%1")
+			table.insert(files, { status = status, path = path })
+		end
+	end
+	return files
+end
+
 --- Read NVIM_ISSUES_REPO from `<cwd>/.neovim/env` (or fall back to shell env var).
 --- Returns nil when unset so callers fall back to the current git repo.
 ---@param cwd string
@@ -106,7 +142,7 @@ local function fetch_prs(cwd)
 	state.prs_loading = true
 	state.prs_err = nil
 
-	local fields = "number,title,isDraft,author,reviewDecision,state"
+	local fields = "number,title,isDraft,author,reviewDecision,state,headRefName"
 	local open_prs, merged_prs = nil, nil
 	local open_err, merged_err = false, false
 	local remaining = 2
@@ -356,48 +392,6 @@ local function render_banner(label)
 	return lines
 end
 
-local function repo_header()
-	local cwd = vim.fn.getcwd()
-	local repo = get_repo_label(cwd)
-	local branch = get_git_branch(cwd)
-	local banner = render_banner(repo)
-
-	local items = {}
-	for _, line in ipairs(banner) do
-		table.insert(items, {
-			align = "center",
-			text = { { line, hl = "SnacksDashboardHeader" } },
-		})
-	end
-
-	local sub = {
-		{ " ", hl = "SnacksDashboardIcon" },
-		{ repo, hl = "Directory" },
-	}
-	if branch then
-		table.insert(sub, { "    " .. branch, hl = "Comment" })
-	end
-	table.insert(items, {
-		align = "center",
-		padding = 1,
-		text = sub,
-	})
-
-	return items
-end
-
-local function section_title(icon, label)
-	local text = icon .. " " .. label:upper()
-	local rule_len = math.max(4, 76 - vim.fn.strdisplaywidth(text) - 1)
-	return {
-		indent = 0,
-		text = {
-			{ text .. " ", hl = "Title" },
-			{ string.rep("─", rule_len), hl = "Comment" },
-		},
-	}
-end
-
 local function pr_style(pr)
 	if pr.state == "MERGED" then
 		return " ", "Keyword", "Comment", nil
@@ -414,6 +408,82 @@ local function pr_style(pr)
 	else
 		return " ", "DiagnosticInfo", "SnacksDashboardDesc", nil
 	end
+end
+
+local function find_branch_pr(branch)
+	if not branch or not state.prs then
+		return nil
+	end
+	local fallback = nil
+	for _, pr in ipairs(state.prs) do
+		if pr.headRefName == branch then
+			if pr.state == "OPEN" then
+				return pr
+			end
+			fallback = fallback or pr
+		end
+	end
+	return fallback
+end
+
+local function repo_header()
+	local cwd = vim.fn.getcwd()
+	local repo = get_repo_label(cwd)
+	local branch = get_git_branch(cwd)
+	local ahead, behind = get_ahead_behind(cwd)
+	local dirty = #get_dirty_files(cwd)
+	local branch_pr = find_branch_pr(branch)
+	local banner = render_banner(repo)
+
+	local items = {}
+	for _, line in ipairs(banner) do
+		table.insert(items, {
+			align = "center",
+			text = { { line, hl = "SnacksDashboardHeader" } },
+		})
+	end
+
+	local sub = {
+		{ " ", hl = "SnacksDashboardIcon" },
+		{ repo, hl = "Directory" },
+	}
+	if branch then
+		table.insert(sub, { "    " .. branch, hl = "Comment" })
+		if ahead > 0 then
+			table.insert(sub, { " ↑" .. ahead, hl = "DiagnosticOk" })
+		end
+		if behind > 0 then
+			table.insert(sub, { " ↓" .. behind, hl = "DiagnosticError" })
+		end
+	end
+	if branch_pr then
+		local _, pr_hl = pr_style(branch_pr)
+		table.insert(sub, { " #" .. branch_pr.number, hl = pr_hl })
+	end
+	if dirty > 0 then
+		local label = dirty == 1 and "1 dirty file" or (dirty .. " dirty files")
+		table.insert(sub, { "   ● " .. label, hl = "DiagnosticWarn" })
+	end
+	table.insert(items, {
+		align = "center",
+		padding = 1,
+		text = sub,
+		action = branch_pr and (":Octo pr edit " .. branch_pr.number) or nil,
+	})
+
+	return items
+end
+
+local function section_title(icon, label)
+	local text = icon .. " " .. label:upper()
+	local rule_len = math.max(4, 76 - vim.fn.strdisplaywidth(text) - 1)
+	return {
+		indent = 0,
+		text = {
+			{ text .. " ", hl = "Title" },
+			{ string.rep("─", rule_len), hl = "Comment" },
+		},
+	}
 end
 
 local function issue_style(issue)
@@ -608,6 +678,47 @@ local function keys_footer()
 	return items
 end
 
+local function dirty_style(status)
+	if status == "??" then
+		return "??", "DiagnosticOk"
+	elseif status:find("D") then
+		return "D ", "DiagnosticError"
+	elseif status:find("A") then
+		return "A ", "DiagnosticOk"
+	elseif status:find("R") then
+		return "R ", "DiagnosticInfo"
+	else
+		return "M ", "DiagnosticWarn"
+	end
+end
+
+local function dirty_items()
+	local cwd = vim.fn.getcwd()
+	local files = get_dirty_files(cwd)
+	local max_items = 10
+	local items = {}
+
+	for idx, file in ipairs(files) do
+		if idx > max_items then
+			table.insert(items, {
+				text = { { string.format("… and %d more", #files - max_items), hl = "Comment" } },
+			})
+			break
+		end
+		local badge, hl = dirty_style(file.status)
+		local is_deleted = file.status:find("D") ~= nil
+		table.insert(items, {
+			text = {
+				{ badge .. " ", hl = hl },
+				{ truncate(file.path, 68), hl = is_deleted and "Comment" or "SnacksDashboardDesc" },
+			},
+			action = is_deleted and ":LazyGit" or (":edit " .. vim.fn.fnameescape(file.path)),
+		})
+	end
+
+	return items
+end
+
 return {
 	"folke/snacks.nvim",
 	priority = 1000,
@@ -682,6 +793,20 @@ return {
 						padding = 1,
 						section_title(" ", repo and ("Assigned Issues (" .. repo .. ")") or "Assigned Issues"),
 						{ indent = 2, issues_items },
+					}
+				end,
+				function()
+					if not is_git_repo() then
+						return {}
+					end
+					local files = get_dirty_files(vim.fn.getcwd())
+					if #files == 0 then
+						return {}
+					end
+					return {
+						padding = 1,
+						section_title(" ", "Dirty Files (" .. #files .. ")"),
+						{ indent = 2, dirty_items },
 					}
 				end,
 				keys_footer,
