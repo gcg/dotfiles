@@ -650,7 +650,7 @@ local function keys_footer()
 		},
 	}
 
-	local col_width = 19
+	local col_widths = { 19, 19, 19, 11 }
 	local items = {
 		{
 			align = "center",
@@ -665,8 +665,9 @@ local function keys_footer()
 			local cell_len = #key + 3 + #label
 			table.insert(chunks, { "[" .. key .. "] ", hl = "SnacksDashboardKey" })
 			table.insert(chunks, { label, hl = "Comment" })
-			if idx < #row then
-				table.insert(chunks, { string.rep(" ", math.max(2, col_width - cell_len)), hl = "Comment" })
+			local pad = col_widths[idx] - cell_len
+			if pad > 0 then
+				table.insert(chunks, { string.rep(" ", pad), hl = "Comment" })
 			end
 		end
 		table.insert(items, {
