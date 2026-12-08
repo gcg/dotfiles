@@ -1,6 +1,9 @@
 local state = {
 	cwd = nil,
 	issues_repo = nil,
+	last_fetched_at = 0,
+	refresh_timer = nil,
+	refresh_interval_ms = nil,
 	prs = nil,
 	prs_err = nil,
 	prs_loading = false,
@@ -86,16 +89,17 @@ local function get_dirty_files(cwd)
 	return files
 end
 
-local function read_issues_repo_from_file(env_file)
+local function read_env_var_from_file(env_file, key)
 	local ok, lines = pcall(vim.fn.readfile, env_file)
 	if not (ok and type(lines) == "table") then
 		return nil
 	end
+	local pattern = "^" .. vim.pesc(key) .. "%s*=%s*(.*)$"
 	for _, line in ipairs(lines) do
 		local trimmed = vim.trim(line)
 		if trimmed ~= "" and not vim.startswith(trimmed, "#") then
 			trimmed = trimmed:gsub("^export%s+", "")
-			local val = trimmed:match("^NVIM_ISSUES_REPO%s*=%s*(.*)$")
+			local val = trimmed:match(pattern)
 			if val then
 				val = vim.trim(val)
 				local quoted = val:match('^"(.*)"$') or val:match("^'(.*)'$")
@@ -113,11 +117,12 @@ local function read_issues_repo_from_file(env_file)
 	return nil
 end
 
---- Read NVIM_ISSUES_REPO from `.neovim/env` in cwd, git toplevel, or main git worktree,
---- falling back to shell env var, then nil (current git repo).
+--- Read a key from `.neovim/env` in cwd, git toplevel, or main git worktree,
+--- falling back to shell env var.
 ---@param cwd string
+---@param key string
 ---@return string|nil
-local function resolve_issues_repo(cwd)
+local function resolve_env_var(cwd, key)
 	local candidates = { cwd }
 
 	local top = vim.system({ "git", "rev-parse", "--show-toplevel" }, { cwd = cwd, text = true }):wait()
@@ -141,18 +146,48 @@ local function resolve_issues_repo(cwd)
 	end
 
 	for _, dir in ipairs(candidates) do
-		local val = read_issues_repo_from_file(dir .. "/.neovim/env")
+		local val = read_env_var_from_file(dir .. "/.neovim/env", key)
 		if val then
 			return val
 		end
 	end
 
-	local env_val = vim.env.NVIM_ISSUES_REPO
+	local env_val = vim.env[key]
 	if env_val and vim.trim(env_val) ~= "" then
 		return vim.trim(env_val)
 	end
 
 	return nil
+end
+
+---@param cwd string
+---@return string|nil
+local function resolve_issues_repo(cwd)
+	return resolve_env_var(cwd, "NVIM_ISSUES_REPO")
+end
+
+--- Auto-refresh interval in minutes from NVIM_DASHBOARD_REFRESH_MINUTES (default 10; 0 disables).
+---@param cwd string
+---@return number
+local function resolve_refresh_minutes(cwd)
+	local raw = resolve_env_var(cwd, "NVIM_DASHBOARD_REFRESH_MINUTES")
+	if raw then
+		local n = tonumber(raw)
+		if n and n >= 0 then
+			return n
+		end
+	end
+	return 10
+end
+
+local function is_dashboard_visible()
+	for _, win in ipairs(vim.api.nvim_list_wins()) do
+		local buf = vim.api.nvim_win_get_buf(win)
+		if vim.bo[buf].filetype == "snacks_dashboard" then
+			return true
+		end
+	end
+	return false
 end
 
 local function refresh_dashboard()
@@ -359,11 +394,52 @@ local function fetch_issues(cwd, issues_repo)
 	end)
 end
 
-local function ensure_fetched(force)
+local ensure_fetched
+
+local function ensure_refresh_timer(interval_ms)
+	if state.refresh_interval_ms == interval_ms and (interval_ms == 0 or state.refresh_timer ~= nil) then
+		return
+	end
+
+	if state.refresh_timer then
+		state.refresh_timer:stop()
+		state.refresh_timer:close()
+		state.refresh_timer = nil
+	end
+
+	state.refresh_interval_ms = interval_ms
+	if interval_ms <= 0 then
+		return
+	end
+
+	local uv = vim.uv or vim.loop
+	local timer = uv.new_timer()
+	if not timer then
+		return
+	end
+	state.refresh_timer = timer
+	timer:start(
+		interval_ms,
+		interval_ms,
+		vim.schedule_wrap(function()
+			if is_dashboard_visible() then
+				ensure_fetched(true, true)
+			end
+		end)
+	)
+end
+
+ensure_fetched = function(force, silent)
 	local cwd = vim.fn.getcwd()
 	local issues_repo = resolve_issues_repo(cwd)
+	local interval_ms = math.floor(resolve_refresh_minutes(cwd) * 60 * 1000)
+	ensure_refresh_timer(interval_ms)
 
-	if force or state.cwd ~= cwd or state.issues_repo ~= issues_repo then
+	local now = (vim.uv or vim.loop).now()
+	local stale = interval_ms > 0 and state.last_fetched_at > 0 and (now - state.last_fetched_at) >= interval_ms
+	local context_changed = state.cwd ~= cwd or state.issues_repo ~= issues_repo
+
+	if context_changed or (force and not silent) then
 		state.cwd = cwd
 		state.issues_repo = issues_repo
 		state.prs = nil
@@ -374,16 +450,26 @@ local function ensure_fetched(force)
 		state.issues_err = nil
 	end
 
-	if is_git_repo() and state.prs == nil and not state.prs_loading then
+	local should_refresh = force or stale or context_changed
+	local triggered = false
+
+	if is_git_repo() and (state.prs == nil or should_refresh) and not state.prs_loading then
 		fetch_prs(cwd)
+		triggered = true
 	end
 
-	if state.reviews == nil and not state.reviews_loading then
+	if (state.reviews == nil or should_refresh) and not state.reviews_loading then
 		fetch_reviews(cwd)
+		triggered = true
 	end
 
-	if (is_git_repo() or issues_repo ~= nil) and state.issues == nil and not state.issues_loading then
+	if (is_git_repo() or issues_repo ~= nil) and (state.issues == nil or should_refresh) and not state.issues_loading then
 		fetch_issues(cwd, issues_repo)
+		triggered = true
+	end
+
+	if triggered then
+		state.last_fetched_at = now
 	end
 end
 
