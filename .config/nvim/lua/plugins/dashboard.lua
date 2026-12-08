@@ -86,32 +86,64 @@ local function get_dirty_files(cwd)
 	return files
 end
 
---- Read NVIM_ISSUES_REPO from `<cwd>/.neovim/env` (or fall back to shell env var).
---- Returns nil when unset so callers fall back to the current git repo.
+local function read_issues_repo_from_file(env_file)
+	local ok, lines = pcall(vim.fn.readfile, env_file)
+	if not (ok and type(lines) == "table") then
+		return nil
+	end
+	for _, line in ipairs(lines) do
+		local trimmed = vim.trim(line)
+		if trimmed ~= "" and not vim.startswith(trimmed, "#") then
+			trimmed = trimmed:gsub("^export%s+", "")
+			local val = trimmed:match("^NVIM_ISSUES_REPO%s*=%s*(.*)$")
+			if val then
+				val = vim.trim(val)
+				local quoted = val:match('^"(.*)"$') or val:match("^'(.*)'$")
+				if quoted then
+					val = vim.trim(quoted)
+				else
+					val = vim.trim(val:gsub("%s+#.*$", ""))
+				end
+				if val ~= "" then
+					return val
+				end
+			end
+		end
+	end
+	return nil
+end
+
+--- Read NVIM_ISSUES_REPO from `.neovim/env` in cwd, git toplevel, or main git worktree,
+--- falling back to shell env var, then nil (current git repo).
 ---@param cwd string
 ---@return string|nil
 local function resolve_issues_repo(cwd)
-	local env_file = cwd .. "/.neovim/env"
-	local ok, lines = pcall(vim.fn.readfile, env_file)
-	if ok and type(lines) == "table" then
-		for _, line in ipairs(lines) do
-			local trimmed = vim.trim(line)
-			if trimmed ~= "" and not vim.startswith(trimmed, "#") then
-				trimmed = trimmed:gsub("^export%s+", "")
-				local val = trimmed:match("^NVIM_ISSUES_REPO%s*=%s*(.*)$")
-				if val then
-					val = vim.trim(val)
-					local quoted = val:match('^"(.*)"$') or val:match("^'(.*)'$")
-					if quoted then
-						val = vim.trim(quoted)
-					else
-						val = vim.trim(val:gsub("%s+#.*$", ""))
-					end
-					if val ~= "" then
-						return val
-					end
-				end
+	local candidates = { cwd }
+
+	local top = vim.system({ "git", "rev-parse", "--show-toplevel" }, { cwd = cwd, text = true }):wait()
+	if top.code == 0 and top.stdout then
+		local root = vim.trim(top.stdout)
+		if root ~= "" and root ~= cwd then
+			table.insert(candidates, root)
+		end
+	end
+
+	-- Also check main worktree root when inside a git worktree
+	local common = vim.system({ "git", "rev-parse", "--path-format=absolute", "--git-common-dir" }, { cwd = cwd, text = true }):wait()
+	if common.code == 0 and common.stdout then
+		local git_dir = vim.trim(common.stdout)
+		if git_dir ~= "" then
+			local main_root = vim.fn.fnamemodify(git_dir, ":h")
+			if main_root ~= "" and main_root ~= cwd then
+				table.insert(candidates, main_root)
 			end
+		end
+	end
+
+	for _, dir in ipairs(candidates) do
+		local val = read_issues_repo_from_file(dir .. "/.neovim/env")
+		if val then
+			return val
 		end
 	end
 
@@ -142,7 +174,7 @@ local function fetch_prs(cwd)
 	state.prs_loading = true
 	state.prs_err = nil
 
-	local fields = "number,title,isDraft,author,reviewDecision,state,headRefName"
+	local fields = "number,title,isDraft,author,reviewDecision,state,headRefName,url"
 	local open_prs, merged_prs = nil, nil
 	local open_err, merged_err = false, false
 	local remaining = 2
@@ -213,6 +245,37 @@ local function fetch_prs(cwd)
 	)
 end
 
+local REVIEW_QUERY = [[
+query {
+  search(query: "is:pr is:open review-requested:@me", type: ISSUE, first: 12) {
+    nodes {
+      ... on PullRequest {
+        number
+        title
+        url
+        isDraft
+        reviewDecision
+        mergeable
+        author { login }
+        repository { name nameWithOwner }
+      }
+    }
+  }
+}
+]]
+
+local function review_priority(pr)
+	if pr.isDraft then
+		return 4
+	elseif pr.reviewDecision == "APPROVED" then
+		return 3
+	elseif pr.reviewDecision == "CHANGES_REQUESTED" then
+		return 2
+	else
+		return 1
+	end
+end
+
 local function fetch_reviews(cwd)
 	if state.reviews_loading then
 		return
@@ -221,16 +284,7 @@ local function fetch_reviews(cwd)
 	state.reviews_err = nil
 
 	vim.system(
-		{
-			"gh",
-			"search",
-			"prs",
-			"--state=open",
-			"--review-requested=@me",
-			"--limit=10",
-			"--json",
-			"number,title,isDraft,author,repository",
-		},
+		{ "gh", "api", "graphql", "-f", "query=" .. REVIEW_QUERY },
 		{ cwd = cwd, text = true },
 		function(res)
 			state.reviews_loading = false
@@ -238,9 +292,19 @@ local function fetch_reviews(cwd)
 				state.reviews = {}
 				state.reviews_err = "Could not load review requests"
 			else
-				local ok, decoded = pcall(vim.json.decode, res.stdout or "[]")
-				if ok and type(decoded) == "table" then
-					state.reviews = decoded
+				local ok, decoded = pcall(vim.json.decode, res.stdout or "{}")
+				local nodes = ok and decoded and decoded.data and decoded.data.search and decoded.data.search.nodes
+				if type(nodes) == "table" then
+					local list = {}
+					for _, node in ipairs(nodes) do
+						if type(node) == "table" and node.number then
+							table.insert(list, node)
+						end
+					end
+					table.sort(list, function(a, b)
+						return review_priority(a) < review_priority(b)
+					end)
+					state.reviews = list
 				else
 					state.reviews = {}
 					state.reviews_err = "Could not parse review requests"
@@ -269,7 +333,7 @@ local function fetch_issues(cwd, issues_repo)
 		"--limit",
 		"12",
 		"--json",
-		"number,title,labels",
+		"number,title,labels,url",
 	}
 	if issues_repo then
 		table.insert(cmd, "-R")
@@ -280,7 +344,8 @@ local function fetch_issues(cwd, issues_repo)
 		state.issues_loading = false
 		if res.code ~= 0 then
 			state.issues = {}
-			state.issues_err = "Could not load issues"
+			local err_line = res.stderr and vim.trim(res.stderr:match("^[^\r\n]+") or "") or ""
+			state.issues_err = err_line ~= "" and truncate("Issues error: " .. err_line, 68) or "Could not load issues"
 		else
 			local ok, decoded = pcall(vim.json.decode, res.stdout or "[]")
 			if ok and type(decoded) == "table" then
@@ -469,6 +534,7 @@ local function repo_header()
 		padding = 1,
 		text = sub,
 		action = branch_pr and (":Octo pr edit " .. branch_pr.number) or nil,
+		url = branch_pr and branch_pr.url or nil,
 	})
 
 	return items
@@ -527,14 +593,18 @@ local function pr_items()
 		return { { text = { { "No recent PRs", hl = "Comment" } } } }
 	end
 
+	local max_line_width = 74
 	local items = {}
 	for _, pr in ipairs(state.prs) do
 		local icon, state_hl, title_hl, badge = pr_style(pr)
+		local num_str = string.format("#%d ", pr.number)
 		local author = pr.author and pr.author.login and (" @" .. pr.author.login) or ""
+		local fixed = 2 + #num_str + (badge and 2 or 0) + #author
+		local title_max = math.max(16, max_line_width - fixed)
 		local chunks = {
 			{ icon, hl = state_hl },
-			{ string.format("#%d ", pr.number), hl = state_hl },
-			{ truncate(pr.title, 52), hl = title_hl },
+			{ num_str, hl = state_hl },
+			{ truncate(pr.title, title_max), hl = title_hl },
 		}
 		if badge then
 			table.insert(chunks, { badge, hl = state_hl })
@@ -545,10 +615,53 @@ local function pr_items()
 		table.insert(items, {
 			text = chunks,
 			action = ":Octo pr edit " .. pr.number,
+			url = pr.url,
 		})
 	end
 
 	return items
+end
+
+local REPO_HLS = {
+	"Function",
+	"String",
+	"Type",
+	"Special",
+	"Constant",
+	"Identifier",
+	"Statement",
+	"PreProc",
+}
+
+local function repo_hl(name)
+	local hash = 0
+	for i = 1, #name do
+		hash = (hash * 31 + name:byte(i)) % 2147483647
+	end
+	return REPO_HLS[(hash % #REPO_HLS) + 1]
+end
+
+local function pad_right(str, width)
+	local w = vim.fn.strdisplaywidth(str)
+	if w >= width then
+		return str
+	end
+	return str .. string.rep(" ", width - w)
+end
+
+local function review_style(pr)
+	if pr.isDraft then
+		return " ", "Comment", "Comment", nil, nil
+	elseif pr.reviewDecision == "APPROVED" then
+		local conflict = pr.mergeable == "CONFLICTING"
+		local badge = conflict and " ⚠" or " ✓"
+		local badge_hl = conflict and "DiagnosticError" or "DiagnosticOk"
+		return "✓ ", "DiagnosticOk", "Comment", badge, badge_hl
+	elseif pr.reviewDecision == "CHANGES_REQUESTED" then
+		return " ", "DiagnosticError", "SnacksDashboardDesc", " ✗", "DiagnosticError"
+	else
+		return " ", "DiagnosticWarn", "SnacksDashboardDesc", nil, nil
+	end
 end
 
 local function review_items()
@@ -566,21 +679,37 @@ local function review_items()
 		return { { text = { { "No PRs waiting for your review", hl = "Comment" } } } }
 	end
 
+	local repo_col = 0
+	local num_col = 0
+	for _, pr in ipairs(state.reviews) do
+		local repo_short = pr.repository and pr.repository.name or (pr.repository and pr.repository.nameWithOwner) or ""
+		repo_col = math.max(repo_col, math.min(14, #repo_short))
+		num_col = math.max(num_col, #("#" .. pr.number))
+	end
+
+	local max_line_width = 74
 	local items = {}
 	for _, pr in ipairs(state.reviews) do
 		local repo_full = pr.repository and pr.repository.nameWithOwner or nil
 		local repo_short = pr.repository and pr.repository.name or repo_full or ""
-		local icon = pr.isDraft and " " or " "
-		local state_hl = pr.isDraft and "Comment" or "DiagnosticWarn"
-		local title_hl = pr.isDraft and "Comment" or "SnacksDashboardDesc"
+		local repo_display = pad_right(truncate(repo_short, repo_col), repo_col)
+		local num_display = pad_right("#" .. pr.number, num_col)
+		local icon, state_hl, title_hl, badge, badge_hl = review_style(pr)
 		local author = pr.author and pr.author.login and (" @" .. pr.author.login) or ""
+
+		-- Budget: icon(2) + repo_col + space(1) + num_col + space(1) + title + badge + author <= 74
+		local fixed = 2 + repo_col + 1 + num_col + 1 + (badge and 2 or 0) + #author
+		local title_max = math.max(12, max_line_width - fixed)
 
 		local chunks = {
 			{ icon, hl = state_hl },
-			{ repo_short .. " ", hl = "Directory" },
-			{ string.format("#%d ", pr.number), hl = state_hl },
-			{ truncate(pr.title, 42), hl = title_hl },
+			{ repo_display .. " ", hl = repo_hl(repo_short) },
+			{ num_display .. " ", hl = state_hl },
+			{ truncate(pr.title, title_max), hl = title_hl },
 		}
+		if badge then
+			table.insert(chunks, { badge, hl = badge_hl or state_hl })
+		end
 		if author ~= "" then
 			table.insert(chunks, { author, hl = "Comment" })
 		end
@@ -590,10 +719,30 @@ local function review_items()
 		table.insert(items, {
 			text = chunks,
 			action = cmd,
+			url = pr.url,
 		})
 	end
 
 	return items
+end
+
+local function label_hex_hl(hex)
+	if not hex or not hex:match("^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$") then
+		return nil
+	end
+	local r = tonumber(hex:sub(1, 2), 16)
+	local g = tonumber(hex:sub(3, 4), 16)
+	local b = tonumber(hex:sub(5, 6), 16)
+	-- Keep very dark label colors legible on dark backgrounds
+	if r + g + b < 120 then
+		r = math.min(255, r + 90)
+		g = math.min(255, g + 90)
+		b = math.min(255, b + 90)
+	end
+	local final_hex = string.format("%02x%02x%02x", r, g, b)
+	local name = "SnacksDashboardGhLabel_" .. final_hex
+	vim.api.nvim_set_hl(0, name, { fg = "#" .. final_hex })
+	return name
 end
 
 local function issues_items()
@@ -612,22 +761,46 @@ local function issues_items()
 	end
 
 	local repo = state.issues_repo
+	local max_line_width = 74
 	local items = {}
 	for _, issue in ipairs(state.issues) do
-		local icon, state_hl, badge_label = issue_style(issue)
+		local icon, fallback_hl = issue_style(issue)
+		local labels = issue.labels or {}
+		local primary_hl = (labels[1] and label_hex_hl(labels[1].color)) or fallback_hl
 		local cmd = repo and string.format(":Octo issue edit %s %d", repo, issue.number)
 			or string.format(":Octo issue edit %d", issue.number)
-		local chunks = {
-			{ icon, hl = state_hl },
-			{ string.format("#%d ", issue.number), hl = state_hl },
-			{ truncate(issue.title, badge_label and 48 or 60), hl = "SnacksDashboardDesc" },
-		}
-		if badge_label then
-			table.insert(chunks, { " [" .. truncate(badge_label, 14) .. "]", hl = state_hl })
+
+		-- Show up to 2 labels with their actual GitHub hex colors
+		local label_chunks = {}
+		local labels_width = 0
+		for i = 1, math.min(2, #labels) do
+			local lbl = labels[i]
+			if lbl and lbl.name then
+				local text = " [" .. truncate(lbl.name, 14) .. "]"
+				if labels_width + #text <= 28 then
+					table.insert(label_chunks, { text, hl = label_hex_hl(lbl.color) or fallback_hl })
+					labels_width = labels_width + #text
+				end
+			end
 		end
+
+		local num_str = string.format("#%d ", issue.number)
+		local fixed = 2 + #num_str + labels_width
+		local title_max = math.max(16, max_line_width - fixed)
+
+		local chunks = {
+			{ icon, hl = primary_hl },
+			{ num_str, hl = primary_hl },
+			{ truncate(issue.title, title_max), hl = "SnacksDashboardDesc" },
+		}
+		for _, lc in ipairs(label_chunks) do
+			table.insert(chunks, lc)
+		end
+
 		table.insert(items, {
 			text = chunks,
 			action = cmd,
+			url = issue.url,
 		})
 	end
 
@@ -639,7 +812,7 @@ local function keys_footer()
 		{
 			{ "f", "Find File" },
 			{ "g", "Find Text" },
-			{ "r", "Recent Files" },
+			{ "o", "Open in Web" },
 			{ "l", "LazyGit" },
 		},
 		{
@@ -764,6 +937,17 @@ return {
 						action = function()
 							ensure_fetched(true)
 							refresh_dashboard()
+						end,
+					},
+					{
+						hidden = true,
+						key = "o",
+						desc = "Open in Browser",
+						action = function(dashboard)
+							local item = dashboard:find(vim.api.nvim_win_get_cursor(dashboard.win))
+							if item and item.url then
+								vim.ui.open(item.url)
+							end
 						end,
 					},
 					{ hidden = true, key = "q", desc = "Quit", action = ":qa" },
